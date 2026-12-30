@@ -77,11 +77,11 @@ inline T sort_init(bool desc) {
 // sorted runs; merge_step sequentially merges TN elements from that split.
 // -----------------------------------------------------------------------------
 
-template <typename Ptr>
-inline int merge_partition(Ptr A, Ptr B, int a_sz, int b_sz, int diag, bool desc) {
-  int lo = max(0, diag - b_sz), hi = min(diag, a_sz);
+template <typename Ptr, typename SizeT>
+inline SizeT merge_partition(Ptr A, Ptr B, SizeT a_sz, SizeT b_sz, SizeT diag, bool desc) {
+  SizeT lo = max(SizeT(0), diag - b_sz), hi = min(diag, a_sz);
   while (lo < hi) {
-    int m = lo + (hi - lo) / 2;
+    SizeT m = lo + (hi - lo) / 2;
     if (sort_compare(B[diag - 1 - m], A[m], desc)) {
       hi = m;
     } else {
@@ -384,11 +384,11 @@ kernel void sort_block(const device T* inp [[buffer(0)]],
 //                 directly (skipping a separate index-widen copy).
 // =============================================================================
 
-template <typename T, typename IdxT, short TPTG, short TN, bool STABLE>
+template <typename T, typename IdxT, short TPTG, short TN, bool STABLE, typename SizeT>
 kernel void mb_sort_block(const device T* inp [[buffer(0)]],
                           device T* dv [[buffer(1)]],
                           device IdxT* di [[buffer(2)]],
-                          constant int& size [[buffer(3)]],
+                          constant SizeT& size [[buffer(3)]],
                           constant long2& strides [[buffer(4)]],
                           constant bool& desc [[buffer(5)]],
                           uint3 tid [[threadgroup_position_in_grid]],
@@ -398,20 +398,20 @@ kernel void mb_sort_block(const device T* inp [[buffer(0)]],
   constexpr int ELEMS_PER_TG = TPTG * TN;
   T init = sort_init<T>(desc);
   long seg = tid.y * stride_seg;
-  int blk = tid.x * ELEMS_PER_TG;
+  SizeT blk = SizeT(tid.x) * ELEMS_PER_TG;
   threadgroup T tgv[ELEMS_PER_TG];
   threadgroup IdxT tgi[ELEMS_PER_TG];
   for (int i = lid.x; i < ELEMS_PER_TG; i += TPTG) {
-    int g = blk + i;
+    SizeT g = blk + i;
     tgv[i] = g < size ? inp[seg + g * stride_sort] : init;
     tgi[i] = g < size ? IdxT(g) : ~IdxT(0);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   block_merge_sort<T, IdxT, TPTG, TN, STABLE>(tgv, tgi, lid.x, desc);
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  int row = tid.y * size;
+  SizeT row = tid.y * size;
   for (int i = lid.x; i < ELEMS_PER_TG; i += TPTG) {
-    int g = blk + i;
+    SizeT g = blk + i;
     if (g < size) {
       dv[row + g] = tgv[i];
       di[row + g] = tgi[i];
@@ -419,40 +419,40 @@ kernel void mb_sort_block(const device T* inp [[buffer(0)]],
   }
 }
 
-template <typename T, typename InIdxT, short TPTG, short TN>
+template <typename T, typename InIdxT, short TPTG, short TN, typename SizeT>
 inline void mb_merge_body(const device T* vi,
                           const device InIdxT* ii,
                           threadgroup T* tgv,
                           threadgroup InIdxT* tgi,
-                          int size,
+                          SizeT size,
                           int merge_tiles,
                           uint tg_x,
                           bool desc,
                           uint lid) {
-  constexpr int ELEMS_PER_TG = TPTG * TN;
+  constexpr SizeT ELEMS_PER_TG = TPTG * TN;
   T init = sort_init<T>(desc);
 
   // Locate the merge group (mg) and our tile inside it (ml). The merge group
   // covers [g_start, g_start + g_span); A is its first half, B is its second.
   const int mg = tg_x / merge_tiles;
   const int ml = tg_x % merge_tiles;
-  const int g_start = ELEMS_PER_TG * merge_tiles * mg;
-  const int g_span = ELEMS_PER_TG * merge_tiles;
-  const int A0 = min(size, g_start);
-  const int A1 = min(size, g_start + g_span / 2);
-  const int B1 = min(size, g_start + g_span);
-  const int asz0 = A1 - A0, bsz0 = B1 - A1;
-  const int diag_lo = min(asz0 + bsz0, ELEMS_PER_TG * ml);
-  const int diag_hi = min(asz0 + bsz0, ELEMS_PER_TG * (ml + 1));
+  const SizeT g_start = ELEMS_PER_TG * merge_tiles * mg;
+  const SizeT g_span = ELEMS_PER_TG * merge_tiles;
+  const SizeT A0 = min(size, g_start);
+  const SizeT A1 = min(size, g_start + g_span / 2);
+  const SizeT B1 = min(size, g_start + g_span);
+  const SizeT asz0 = A1 - A0, bsz0 = B1 - A1;
+  const SizeT diag_lo = min(asz0 + bsz0, ELEMS_PER_TG * ml);
+  const SizeT diag_hi = min(asz0 + bsz0, ELEMS_PER_TG * (ml + 1));
 
   // TG-wide partition: every thread does the same binary search over device
   // memory in registers. Cheaper than the lid.x==0 broadcast: same result, no
   // barriers, no narrowing through InIdxT (which would corrupt at sort_size
   // = 65536 where Ast/Aed can equal size).
-  const int Ast = A0 + merge_partition(vi + A0, vi + A1, asz0, bsz0, diag_lo, desc);
-  const int Aed = A0 + merge_partition(vi + A0, vi + A1, asz0, bsz0, diag_hi, desc);
-  const int Bst = min(size, A0 + A1 + diag_lo - Ast);
-  const int Bed = min(size, A0 + A1 + diag_hi - Aed);
+  const SizeT Ast = A0 + merge_partition(vi + A0, vi + A1, asz0, bsz0, diag_lo, desc);
+  const SizeT Aed = A0 + merge_partition(vi + A0, vi + A1, asz0, bsz0, diag_hi, desc);
+  const SizeT Bst = min(size, A0 + A1 + diag_lo - Ast);
+  const SizeT Bed = min(size, A0 + A1 + diag_hi - Aed);
   const int Asz = Aed - Ast, Bsz = Bed - Bst;
 
   for (int x = lid; x < ELEMS_PER_TG; x += TPTG) {
@@ -482,16 +482,16 @@ inline void mb_merge_body(const device T* vi,
   threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 
-template <typename T, typename InIdxT, typename OutIdxT, short TPTG, short TN>
+template <typename T, typename InIdxT, typename OutIdxT, short TPTG, short TN, typename SizeT>
 kernel void mb_merge(const device T* vi [[buffer(0)]],
                      const device InIdxT* ii [[buffer(1)]],
                      device T* vo [[buffer(2)]],
                      device OutIdxT* io [[buffer(3)]],
-                     constant int3& dims [[buffer(4)]],
+                     constant vec<SizeT, 3>& dims [[buffer(4)]],
                      constant bool& desc [[buffer(5)]],
                      uint3 tid [[threadgroup_position_in_grid]],
                      uint3 lid [[thread_position_in_threadgroup]]) {
-  const int size = dims.x;
+  const SizeT size = dims.x;
   const int merge_tiles = dims.y;
   constexpr int ELEMS_PER_TG = TPTG * TN;
   vi += tid.y * size;
@@ -503,9 +503,9 @@ kernel void mb_merge(const device T* vi [[buffer(0)]],
   threadgroup InIdxT tgi[ELEMS_PER_TG];
   mb_merge_body<T, InIdxT, TPTG, TN>(vi, ii, tgv, tgi, size, merge_tiles, tid.x, desc, lid.x);
 
-  int base = tid.x * ELEMS_PER_TG;
+  SizeT base = SizeT(tid.x) * ELEMS_PER_TG;
   for (int i = lid.x; i < ELEMS_PER_TG; i += TPTG) {
-    int g = base + i;
+    SizeT g = base + i;
     if (g < size) {
       vo[g] = tgv[i];
       io[g] = OutIdxT(tgi[i]);
@@ -543,7 +543,14 @@ kernel void mb_merge(const device T* vi [[buffer(0)]],
   INSTANTIATE_SORT_VARIANT(T, TPTG, TN, true, "_stable") \
   INSTANTIATE_MERGE(T, TPTG, TN)
 
+#define INSTANTIATE_LARGE_SORT(T)                                                                                      \
+  template [[host_name("mb_sort_block_" #T "_tptg512_u64_stable")]] kernel void mb_sort_block<T, ulong, 512, 4, true>( \
+      const device T*, device T*, device ulong*, constant long&, constant long2&, constant bool&, uint3, uint3);       \
+  template [[host_name("mb_merge_" #T "_tptg512_u64")]] kernel void mb_merge<T, ulong, ulong, 512, 4>(                 \
+      const device T*, const device ulong*, device T*, device ulong*, constant long3&, constant bool&, uint3, uint3);
+
 #define INSTANTIATE_ALL_TPTG(T) \
+  INSTANTIATE_LARGE_SORT(T)     \
   INSTANTIATE_SORT(T, 32, 4)    \
   INSTANTIATE_SORT(T, 64, 4)    \
   INSTANTIATE_SORT(T, 128, 4)   \

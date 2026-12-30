@@ -31,6 +31,7 @@ from torch.testing._internal.common_device_type import (
     deviceCountAtLeast,
     dtypes,
     instantiate_device_type_tests,
+    largeTensorTest,
     onlyAccelerator,
     OpDTypes,
     ops,
@@ -73,6 +74,7 @@ from torch.testing._internal.common_utils import (
     noncontiguous_like,
     parametrize,
     run_tests,
+    serialTest,
     set_default_dtype,
     skipIfMPS,
     skipIfTorchDynamo,
@@ -386,6 +388,23 @@ class TestCommon(TestCase):
         expected = fn(x.double())
         actual = fn(x.to(device)).cpu().double()
         self.assertEqual(actual, expected, atol=0, rtol=3e-7)
+
+    @onlyAccelerator
+    @serialTest()
+    @parametrize(
+        "rows,n", [(1, 2**31 + 1), (1, 2**32 + 1), (2**18 + 1, 8192), (129, 2**24)]
+    )
+    # Input and up to three value/index pairs.
+    @largeTensorTest(lambda self, device, rows, n: 28 * rows * n)
+    def test_sort_large_dim(self, device, rows, n):
+        x = torch.zeros((rows, n), dtype=torch.int8, device=device)
+        x[0, -1] = -2
+        x[-1, -1] = -1
+        values, indices = x.sort(stable=True)
+        self.assertEqual(values[0, 0], x[0, -1])
+        self.assertEqual(values[-1, :2], torch.tensor([-1, 0], dtype=x.dtype))
+        self.assertEqual(indices[-1, :2], torch.tensor([n - 1, 0]))
+        self.assertEqual(indices[-1, -1].item(), n - 2)
 
     # Tests that the cpu and gpu results are consistent
     @onlyAccelerator

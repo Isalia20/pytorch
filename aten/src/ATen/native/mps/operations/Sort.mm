@@ -15,6 +15,7 @@
 #include <c10/metal/common.h>
 #include <c10/util/safe_conv.h>
 #include <fmt/format.h>
+#include <limits>
 #include <utility>
 
 #ifndef AT_PER_OPERATOR_HEADERS
@@ -40,8 +41,12 @@ using namespace mps;
 // Selection window for topk/kthvalue: emit sorted ranks [offset, offset+count)
 // to the output's sort dim. count == 0 means a full sort (no selection).
 struct TopKParams {
-  int offset = 0;
-  int count = 0;
+  int64_t offset = 0;
+  int64_t count = 0;
+
+  std::array<int32_t, 2> as_int2() const {
+    return {static_cast<int32_t>(offset), static_cast<int32_t>(count)};
+  }
 };
 
 #ifndef PYTORCH_JIT_COMPILE_SHADERS
@@ -242,8 +247,7 @@ static void sort_radix(const Tensor& input,
         enc = mpsStream->commandEncoder();
         [enc setComputePipelineState:pso];
         if (use_direct && sel_mode) {
-          mtl_setArgs(
-              enc, k_in, i_in, values, indices, histograms, dims, flags, std::array<int32_t, 2>{sel.offset, sel.count});
+          mtl_setArgs(enc, k_in, i_in, values, indices, histograms, dims, flags, sel.as_int2());
         } else if (use_direct) {
           mtl_setArgs(enc, k_in, i_in, values, indices, histograms, dims, flags);
         } else {
@@ -301,8 +305,7 @@ static void sort_single_block(const Tensor& input,
       [enc setComputePipelineState:pso];
       const auto strides = std::array<int64_t, 2>{stride_sort, stride_seg};
       if (sel.count > 0) {
-        mtl_setArgs(
-            enc, input, values, indices, sort_size, strides, descending, std::array<int32_t, 2>{sel.offset, sel.count});
+        mtl_setArgs(enc, input, values, indices, sort_size, strides, descending, sel.as_int2());
       } else {
         mtl_setArgs(enc, input, values, indices, sort_size, strides, descending);
       }
@@ -312,26 +315,28 @@ static void sort_single_block(const Tensor& input,
   });
 }
 
+template <typename SizeT>
 static void sort_multi_block(const Tensor& input,
                              const Tensor& values,
                              const Tensor& indices,
                              int64_t dim,
                              bool descending,
-                             int sort_size,
+                             SizeT sort_size,
                              int64_t stride_sort,
                              int64_t stride_seg,
                              int tptg,
                              bool stable,
                              TopKParams sel = {},
                              bool keyed = false) {
+  constexpr bool use_u64 = sizeof(SizeT) == 8;
   const bool sel_mode = sel.count > 0;
   const int elems_per_tg = tptg * static_cast<int>(c10::metal::ILP_PER_THREAD);
   const int n_rows = static_cast<int>(input.numel() / sort_size);
-  const int n_blocks = at::ceil_div(sort_size, elems_per_tg);
+  const int n_blocks = at::ceil_div<SizeT>(sort_size, elems_per_tg);
   const bool need_permute = (dim != input.ndimension() - 1);
 
   Tensor work_in = input;
-  if (need_permute) {
+  if (need_permute || use_u64) {
     work_in = input.movedim(dim, -1).contiguous();
     stride_sort = 1;
     stride_seg = sort_size;
@@ -340,7 +345,8 @@ static void sort_multi_block(const Tensor& input,
   // ushort indices halve merge bandwidth; direct_final lets the last merge
   // write long indices straight to output, skipping a widen copy.
   // count==1 flat-maps to the output for any dim; count>1 is last-dim by construction.
-  const bool direct_final = !need_permute || sel.count == 1;
+  const bool direct_final = use_u64 ? !sel_mode && !need_permute && values.is_contiguous() && indices.is_contiguous()
+                                    : !need_permute || sel.count == 1;
   // Keyed float path sorts to_radix_key(value) as an integer key (branch-free vs
   // the float compare); the final fkey kernel inverts on store, so needs direct_final.
   TORCH_INTERNAL_ASSERT(!keyed || (direct_final && n_blocks > 1));
@@ -349,8 +355,7 @@ static void sort_multi_block(const Tensor& input,
   const bool key16 = values.element_size() == 2;
   const auto key_dtype = key16 ? at::kShort : at::kInt;
   auto opts_val = keyed ? at::TensorOptions().dtype(key_dtype).device(values.device()) : values.options();
-  auto opts_idx = use_u16 ? at::TensorOptions().dtype(at::kShort).device(values.device())
-                          : at::TensorOptions().dtype(at::kInt).device(values.device());
+  auto opts_idx = indices.options().dtype(use_u64 ? kLong : use_u16 ? kShort : kInt);
 
   auto buf_v0 = at::empty({n_rows, sort_size}, opts_val);
   auto buf_i0 = at::empty({n_rows, sort_size}, opts_idx);
@@ -358,22 +363,22 @@ static void sort_multi_block(const Tensor& input,
   auto buf_i1 = n_blocks > 1 ? at::empty({n_rows, sort_size}, opts_idx) : Tensor{};
 
   const auto type_str = scalarToMetalTypeString(values);
-  const char* u16_sfx = use_u16 ? "_u16" : "";
+  const char* idx_sfx = use_u64 ? "_u64" : use_u16 ? "_u16" : "";
   const char* stable_sfx = stable ? "_stable" : "";
   const std::string_view key_type = key16 ? "ushort" : "uint";
   const std::string_view final_sel_sfx = sel_mode ? "_topk" : "";
   // Keyed reuses the same mb_merge on the integer key; only block load and final
   // store differ. Non-keyed merges the value type directly.
   const std::string_view merge_ty = keyed ? key_type : std::string_view(type_str);
-  const auto merge_fn = fmt::format("mb_merge_{}_tptg{}{}", merge_ty, tptg, u16_sfx);
+  const auto merge_fn = fmt::format("mb_merge_{}_tptg{}{}", merge_ty, tptg, idx_sfx);
   std::string block_fn, final_fn;
   if (keyed) {
-    block_fn = fmt::format("mb_sort_block_fkey_{}_tptg{}{}", type_str, tptg, u16_sfx);
-    final_fn = fmt::format("mb_merge_final{}_fkey_{}_tptg{}{}", final_sel_sfx, type_str, tptg, u16_sfx);
+    block_fn = fmt::format("mb_sort_block_fkey_{}_tptg{}{}", type_str, tptg, idx_sfx);
+    final_fn = fmt::format("mb_merge_final{}_fkey_{}_tptg{}{}", final_sel_sfx, type_str, tptg, idx_sfx);
   } else {
     // mb_sort_block has stable variants; mb_merge doesn't (stable on stable input).
-    block_fn = fmt::format("mb_sort_block_{}_tptg{}{}{}", type_str, tptg, u16_sfx, stable_sfx);
-    final_fn = fmt::format("mb_merge_final{}_{}_tptg{}{}", final_sel_sfx, type_str, tptg, u16_sfx);
+    block_fn = fmt::format("mb_sort_block_{}_tptg{}{}{}", type_str, tptg, idx_sfx, stable_sfx);
+    final_fn = use_u64 ? merge_fn : fmt::format("mb_merge_final{}_{}_tptg{}{}", final_sel_sfx, type_str, tptg, idx_sfx);
   }
 
   int total_rounds = 0;
@@ -413,9 +418,9 @@ static void sort_multi_block(const Tensor& input,
           getMPSProfiler().beginProfileKernel(pso, is_last ? final_fn : merge_fn, {v_in}, mpsStream);
           enc = mpsStream->commandEncoder();
           [enc setComputePipelineState:pso];
-          const auto dims = c10::metal::vec3<int32_t>{sort_size, merge_tiles, n_blocks};
+          const auto dims = c10::metal::vec3<SizeT>{sort_size, merge_tiles, n_blocks};
           if (is_last && sel_mode) {
-            mtl_setArgs(enc, v_in, i_in, v_out, i_out, dims, stage_desc, std::array<int32_t, 2>{sel.offset, sel.count});
+            mtl_setArgs(enc, v_in, i_in, v_out, i_out, dims, stage_desc, sel.as_int2());
           } else {
             mtl_setArgs(enc, v_in, i_in, v_out, i_out, dims, stage_desc);
           }
@@ -432,7 +437,10 @@ static void sort_multi_block(const Tensor& input,
 
   const auto& final_v = (total_rounds % 2 == 1) ? buf_v1 : buf_v0;
   const auto& final_i = (total_rounds % 2 == 1) ? buf_i1 : buf_i0;
-  if (need_permute) {
+  if (sel_mode) {
+    values.copy_(final_v.narrow(1, sel.offset, sel.count).view(values.sizes()));
+    indices.copy_(final_i.narrow(1, sel.offset, sel.count).view(indices.sizes()));
+  } else if (need_permute) {
     values.copy_(final_v.view(work_in.sizes()).movedim(-1, dim));
     indices.copy_(final_i.view(work_in.sizes()).movedim(-1, dim));
   } else {
@@ -453,19 +461,33 @@ static void sort_out_mps_impl(const Tensor& self,
   }
 
   dim = maybe_wrap_dim(dim, self.dim(), true);
-  if (self.dim() == 0 && self.numel() == 1) {
+  const int64_t size = self.dim() == 0 ? 1 : self.size(dim);
+  if (size == 1) {
     values.copy_(self);
     indices.zero_();
     return;
   }
 
-  int sort_size = static_cast<int>(self.size(dim));
-  if (sort_size <= 1) {
-    values.copy_(self);
-    indices.zero_();
+  // The last merge rounds the span up to a power of two, which overflows int above 2^30.
+  if (C10_UNLIKELY(size > (1LL << 30))) {
+    return sort_multi_block(self, values, indices, dim, descending, size, 1, size, 512, /*stable=*/true, sel);
+  }
+  // Keep row offsets in the 32-bit kernels in range without splitting a sorted row.
+  constexpr int64_t max_elems = std::numeric_limits<int32_t>::max();
+  if (C10_UNLIKELY(self.numel() > max_elems)) {
+    int64_t d = 0;
+    while (d == dim || self.size(d) == 1) {
+      ++d;
+    }
+    const auto chunk = std::max<int64_t>(1, max_elems / (self.numel() / self.size(d)));
+    for (int64_t start = 0; start < self.size(d); start += chunk) {
+      const auto len = std::min(chunk, self.size(d) - start);
+      auto batch = [&](const Tensor& t) { return t.narrow(d, start, len); };
+      sort_out_mps_impl(batch(self), stable, dim, descending, batch(values), batch(indices), sel);
+    }
     return;
   }
-
+  const int sort_size = static_cast<int>(size);
   const bool sel_mode = sel.count > 0;
   const bool need_copy_back = !values.is_contiguous() || !indices.is_contiguous();
   auto out_vals = need_copy_back ? at::empty(values.sizes(), values.options()) : values;
@@ -563,7 +585,7 @@ void kthvalue_out_mps_impl(const Tensor& self, int64_t k, int64_t dim, Tensor& v
                     /*descending=*/false,
                     values,
                     indices,
-                    TopKParams{/*offset=*/static_cast<int>(k - 1), /*count=*/1});
+                    TopKParams{/*offset=*/k - 1, /*count=*/1});
 }
 
 // Float median: full sort along the last dim, then a per-row NaN-aware pick.
@@ -629,7 +651,7 @@ static std::tuple<Tensor&, Tensor&> median_with_indices_impl_mps(Tensor& values,
 
   if (!self.is_floating_point()) {
     // no NaNs possible: select rank (n-1)/2 directly, like kthvalue
-    const auto k = static_cast<int>((self.size(dim) - 1) / 2);
+    const auto k = (self.size(dim) - 1) / 2;
     sort_out_mps_impl(self, /*stable=*/false, dim, /*descending=*/false, vals, inds, TopKParams{k, 1});
   } else {
     const bool direct = vals.is_contiguous() && inds.is_contiguous();
@@ -744,7 +766,7 @@ TORCH_IMPL_FUNC(topk_out_mps)
     return;
   }
 
-  TopKParams sel{/*offset=*/0, /*count=*/static_cast<int>(k)};
+  TopKParams sel{/*offset=*/0, /*count=*/k};
   const bool descending = largest;
 
   if (dim == self.dim() - 1) {
