@@ -43,10 +43,6 @@ using namespace mps;
 struct TopKParams {
   int64_t offset = 0;
   int64_t count = 0;
-
-  std::array<int32_t, 2> as_int2() const {
-    return {static_cast<int32_t>(offset), static_cast<int32_t>(count)};
-  }
 };
 
 #ifndef PYTORCH_JIT_COMPILE_SHADERS
@@ -247,7 +243,8 @@ static void sort_radix(const Tensor& input,
         enc = mpsStream->commandEncoder();
         [enc setComputePipelineState:pso];
         if (use_direct && sel_mode) {
-          mtl_setArgs(enc, k_in, i_in, values, indices, histograms, dims, flags, sel.as_int2());
+          mtl_setArgs(
+              enc, k_in, i_in, values, indices, histograms, dims, flags, std::array{int(sel.offset), int(sel.count)});
         } else if (use_direct) {
           mtl_setArgs(enc, k_in, i_in, values, indices, histograms, dims, flags);
         } else {
@@ -305,7 +302,8 @@ static void sort_single_block(const Tensor& input,
       [enc setComputePipelineState:pso];
       const auto strides = std::array<int64_t, 2>{stride_sort, stride_seg};
       if (sel.count > 0) {
-        mtl_setArgs(enc, input, values, indices, sort_size, strides, descending, sel.as_int2());
+        mtl_setArgs(
+            enc, input, values, indices, sort_size, strides, descending, std::array{int(sel.offset), int(sel.count)});
       } else {
         mtl_setArgs(enc, input, values, indices, sort_size, strides, descending);
       }
@@ -345,8 +343,9 @@ static void sort_multi_block(const Tensor& input,
   // ushort indices halve merge bandwidth; direct_final lets the last merge
   // write long indices straight to output, skipping a widen copy.
   // count==1 flat-maps to the output for any dim; count>1 is last-dim by construction.
-  const bool direct_final = use_u64 ? !sel_mode && !need_permute && values.is_contiguous() && indices.is_contiguous()
-                                    : !need_permute || sel.count == 1;
+  const bool direct_u32 = !use_u64 && (!need_permute || sel.count == 1);
+  const bool direct_u64 = use_u64 && !sel_mode && !need_permute && values.is_contiguous() && indices.is_contiguous();
+  const bool direct_final = direct_u32 || direct_u64;
   // Keyed float path sorts to_radix_key(value) as an integer key (branch-free vs
   // the float compare); the final fkey kernel inverts on store, so needs direct_final.
   TORCH_INTERNAL_ASSERT(!keyed || (direct_final && n_blocks > 1));
@@ -420,7 +419,7 @@ static void sort_multi_block(const Tensor& input,
           [enc setComputePipelineState:pso];
           const auto dims = c10::metal::vec3<SizeT>{sort_size, merge_tiles, n_blocks};
           if (is_last && sel_mode) {
-            mtl_setArgs(enc, v_in, i_in, v_out, i_out, dims, stage_desc, sel.as_int2());
+            mtl_setArgs(enc, v_in, i_in, v_out, i_out, dims, stage_desc, std::array{int(sel.offset), int(sel.count)});
           } else {
             mtl_setArgs(enc, v_in, i_in, v_out, i_out, dims, stage_desc);
           }
